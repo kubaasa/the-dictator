@@ -9,6 +9,7 @@ const CLOSING_TAG_RE = new RegExp(`<\\/(${WRAPPER_TAGS})>$`, 'i');
 const ANY_WRAPPER_TAG_RE = new RegExp(`<\\/?(?:${WRAPPER_TAGS})>`, 'i');
 const INPUT_TAG_RE = /<\/?input>/i;
 const TOKEN_RE = /[\p{L}\p{N}]{3,}/gu;
+const NUMBER_RE = /\d+(?:[.,]\d+)*/g;
 
 const MIN_INPUT_TOKENS_FOR_CONTAINMENT = 6;
 const MIN_CONTAINMENT = 0.6;
@@ -32,6 +33,10 @@ function tokens(text: string): string[] {
   return text.toLowerCase().match(TOKEN_RE) ?? [];
 }
 
+function numbers(text: string): string[] {
+  return (text.match(NUMBER_RE) ?? []).map((n) => n.replace(/,/g, '.'));
+}
+
 export function wordContainment(output: string, input: string): number {
   const outTokens = tokens(output);
   if (outTokens.length === 0) return 1;
@@ -45,6 +50,8 @@ export function validateModelOutput(output: string, input: string, strict: boole
   if (INPUT_TAG_RE.test(text)) return { text: null, reason: 'input echo' };
   if (!strict) return { text, reason: null };
 
+  const dictatedNumbers = new Set(numbers(input));
+  if (numbers(text).some((n) => !dictatedNumbers.has(n))) return { text: null, reason: 'invented number' };
   if (tokens(input).length >= MIN_INPUT_TOKENS_FOR_CONTAINMENT) {
     const containment = wordContainment(text, input);
     if (containment < MIN_CONTAINMENT) return { text: null, reason: `containment ${containment.toFixed(2)}` };
