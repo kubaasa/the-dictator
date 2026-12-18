@@ -4,6 +4,24 @@ Release notes are kept in plain text so they render correctly in the in-app
 update window (electron-updater shows the GitHub release body verbatim — no
 Markdown or HTML formatting).
 
+## 3.0.1
+
+- Fixed: with a quiet microphone the app rejected real speech as "Audio
+  too quiet" and could cut off the end of recordings longer than 30
+  seconds. Speech is now detected relative to how loud the recording
+  itself is.
+- Fixed: when the microphone was reopened at the start of a recording, the
+  first seconds were missing from the transcription.
+- Fixed: a very short accidental press of the shortcut no longer shows a
+  microphone error.
+- Fixed: the app could get stuck on "transcribing" after the recording
+  widget's window was lost. The widget is now recreated at the next
+  recording.
+- Fixed: AI post-processing replaced dictated names and numbers, such as
+  model names and versions, with different ones.
+- Improved: a failed transcription is written to the log file with its
+  cause.
+
 ## 3.0.0
 
 A hardened and lighter build on a newer engine.
