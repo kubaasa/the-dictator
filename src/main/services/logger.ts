@@ -5,7 +5,7 @@ log.transports.file.level = 'info';
 log.transports.file.maxSize = 5 * 1024 * 1024;
 log.transports.console.level = 'debug';
 
-log.transports.file.format = '[{y}-{m}-{d} {h}:{i}:{s}] [{level}]{scope} {text}';
+log.transports.file.format = '[{y}-{m}-{d} {h}:{i}:{s}.{ms}] [{level}]{scope} {text}';
 log.transports.console.format = '[{level}]{scope} {text}';
 
 // API key patterns masked in logs and Sentry events (sentry.ts imports this). Add the

@@ -55,6 +55,13 @@ function formatApiError(err: unknown): string {
   return String(err);
 }
 
+function describeError(err: unknown): string {
+  const status = (err as { status?: unknown } | null)?.status;
+  const name = err instanceof Error ? err.name : typeof err;
+  const message = err instanceof Error ? err.message : String(err);
+  return typeof status === 'number' ? `${name} status=${status}: ${message}` : `${name}: ${message}`;
+}
+
 const CLIPBOARD_WRITE_ATTEMPTS = 3;
 const CLIPBOARD_RETRY_DELAY_MS = 30;
 
@@ -133,6 +140,7 @@ const MAX_RECORDING_SECONDS = 60 * 60;
 const MAX_COMPRESSED_AUDIO_BYTES = 100 * 1024 * 1024;
 const MAX_CLOUD_WAV_BYTES = 20 * 1024 * 1024;
 const WAV_BYTES_PER_SAMPLE = 2;
+const ACCIDENTAL_TAP_SECONDS = 0.5;
 const MAX_MIGRATED_ENTRIES = 10_000;
 const MAX_ENTRY_TEXT_LENGTH = 100_000;
 const MAX_PROMPT_LENGTH = 4000;
@@ -553,7 +561,7 @@ export function registerIpcHandlers(
     return { ready: true };
   });
 
-  async function transcribeBuffer(event: IpcMainInvokeEvent, audioBuffer: ArrayBuffer, sampleRate: number, recordingId?: string, compressedAudio?: ArrayBuffer): Promise<void> {
+  async function transcribeBuffer(event: IpcMainInvokeEvent, audioBuffer: ArrayBuffer, sampleRate: number, recordingId?: string, compressedAudio?: ArrayBuffer, compressedIsPartial?: boolean): Promise<void> {
     // Validate before any work: a bad id used to be caught only after the text had already
     // been pasted, and a non-positive sampleRate turns every duration into Infinity.
     let entryId: string;
@@ -571,7 +579,11 @@ export function registerIpcHandlers(
       if (compressedAudio != null && (!types.isArrayBuffer(compressedAudio) || compressedAudio.byteLength > MAX_COMPRESSED_AUDIO_BYTES)) {
         throw new Error('Invalid compressed audio');
       }
+      if (compressedIsPartial != null && typeof compressedIsPartial !== 'boolean') {
+        throw new Error('Invalid compressed audio flag');
+      }
     } catch (argErr) {
+      log.warn('Transcription request rejected: %s', describeError(argErr));
       setTranscriptionState('error', 1500);
       event.sender.send(IPC.TRANSCRIPTION_ERROR, formatApiError(argErr));
       return;
@@ -601,9 +613,18 @@ export function registerIpcHandlers(
     }
     const metrics = measureSpeech(samples, sampleRate);
     if (metrics.speechSeconds < MIN_SPEECH_SECONDS) {
+      if (metrics.durationSeconds < ACCIDENTAL_TAP_SECONDS) {
+        log.info(
+          'Recording of %ss without speech discarded as an accidental tap (id=%s rms=%s peak=%s)',
+          metrics.durationSeconds.toFixed(2), entryId, metrics.rms.toFixed(4), metrics.peak.toFixed(3),
+        );
+        setTranscriptionState('idle');
+        return;
+      }
       log.info(
-        'Audio below speech threshold (id=%s rms=%s peak=%s speech=%ss of %ss) — skipping transcription',
+        'Audio below speech threshold (id=%s rms=%s peak=%s speech=%ss of %ss thr=%s) — skipping transcription',
         entryId, metrics.rms.toFixed(4), metrics.peak.toFixed(3), metrics.speechSeconds.toFixed(2), metrics.durationSeconds.toFixed(1),
+        metrics.speechThreshold.toFixed(4),
       );
       const quietMsg = 'Audio too quiet, nothing to transcribe. Check your microphone.';
       for (const win of BrowserWindow.getAllWindows()) {
@@ -616,6 +637,7 @@ export function registerIpcHandlers(
 
     setTranscriptionState('transcribing');
     aiService.warmup().catch((err) => { log.warn('AI warmup failed:', err); });
+    let sentAs = 'nothing yet';
     try {
       // Adaptive timeout: max(30s, audioDuration * 3), capped at 120s
       const audioDurationSec = samples.length / sampleRate;
@@ -625,12 +647,24 @@ export function registerIpcHandlers(
       );
 
       const emptyTailWindow = hasEmptyTailWindow(metrics);
+      const hasWebm = engine === 'cloud' && (compressedAudio?.byteLength ?? 0) > 0;
       let whisperInput: ArrayBuffer | Buffer = audioBuffer;
       let whisperCompressed = compressedAudio;
+      if (!emptyTailWindow && hasWebm && compressedIsPartial === true) {
+        const wavBytes = samples.length * WAV_BYTES_PER_SAMPLE;
+        if (wavBytes > MAX_CLOUD_WAV_BYTES) {
+          log.warn(
+            'Mic was reacquired during recording (id=%s) but WAV would be %s MB, sending the WebM that starts after the swap',
+            entryId, (wavBytes / (1024 * 1024)).toFixed(1),
+          );
+        } else {
+          whisperCompressed = undefined;
+          log.info('Mic was reacquired during recording (id=%s), sending WAV so the audio before the swap is kept', entryId);
+        }
+      }
       if (emptyTailWindow) {
         const kept = cutTrailingSilence(samples, sampleRate, metrics);
         const wavBytes = kept.length * WAV_BYTES_PER_SAMPLE;
-        const hasWebm = engine === 'cloud' && (compressedAudio?.byteLength ?? 0) > 0;
         if (hasWebm && wavBytes > MAX_CLOUD_WAV_BYTES) {
           log.warn(
             'Trailing silence %ss after %ss of audio (id=%s) kept: WAV would be %s MB, sending the uncut WebM',
@@ -647,6 +681,10 @@ export function registerIpcHandlers(
           }
         }
       }
+
+      sentAs = hasWebm && whisperCompressed
+        ? `webm ${(whisperCompressed.byteLength / (1024 * 1024)).toFixed(1)} MB`
+        : `pcm ${(whisperInput.byteLength / (1024 * 1024)).toFixed(1)} MB`;
 
       const abort = new AbortController();
       const timeoutId = setTimeout(() => abort.abort(), adaptiveTimeout);
@@ -757,10 +795,10 @@ export function registerIpcHandlers(
       // a value well below ~1.3 on a long recording means Whisper dropped part of the speech.
       const rawWords = countWords(rawText);
       log.info(
-        'Transcription done. id=%s autoPaste=%s, chars=%d, audio=%ss, speech=%ss, longestRun=%ss, trailingSilence=%ss, rawWords=%d, wps=%s, avgLogprob=%s, noSpeech=%s',
+        'Transcription done. id=%s autoPaste=%s, chars=%d, audio=%ss, speech=%ss, longestRun=%ss, trailingSilence=%ss, rawWords=%d, wps=%s, avgLogprob=%s, noSpeech=%s, thr=%s',
         entryId, autoPaste, text.length, audioDurationSec.toFixed(1), metrics.speechSeconds.toFixed(1), metrics.longestSpeechRunSeconds.toFixed(2),
         metrics.trailingSilenceSeconds.toFixed(1), rawWords, (rawWords / audioDurationSec).toFixed(2),
-        avgLogprob === null ? 'n/a' : avgLogprob.toFixed(3), formatNoSpeech(noSpeech),
+        avgLogprob === null ? 'n/a' : avgLogprob.toFixed(3), formatNoSpeech(noSpeech), metrics.speechThreshold.toFixed(4),
       );
 
       const clipboardOk = await writeClipboardVerified(textForPasteTarget(text, pasteService.getTargetWindowClass()));
@@ -810,6 +848,10 @@ export function registerIpcHandlers(
       event.sender.send(IPC.TRANSCRIPTION_RESULT, { id: entryId, text, appName, durationSeconds });
     } catch (err) {
       const msg = formatApiError(err);
+      log.warn(
+        'Dictation failed (id=%s engine=%s audio=%ss sent=%s): %s',
+        entryId, engine, metrics.durationSeconds.toFixed(1), sentAs, describeError(err),
+      );
       setTranscriptionState('error', 1500);
       event.sender.send(IPC.TRANSCRIPTION_ERROR, msg);
       const overlay = getOverlayWindow();
@@ -819,8 +861,8 @@ export function registerIpcHandlers(
 
   // A recording stopped while the previous one is still transcribing used to be rejected,
   // which dropped the audio with no history row and no visible error.
-  guardedIpc.handle(IPC.TRANSCRIPTION_START_BUFFER, (event, audioBuffer: ArrayBuffer, sampleRate: number, recordingId?: string, compressedAudio?: ArrayBuffer) => {
-    const run = transcriptionQueue.then(() => transcribeBuffer(event, audioBuffer, sampleRate, recordingId, compressedAudio));
+  guardedIpc.handle(IPC.TRANSCRIPTION_START_BUFFER, (event, audioBuffer: ArrayBuffer, sampleRate: number, recordingId?: string, compressedAudio?: ArrayBuffer, compressedIsPartial?: boolean) => {
+    const run = transcriptionQueue.then(() => transcribeBuffer(event, audioBuffer, sampleRate, recordingId, compressedAudio, compressedIsPartial));
     transcriptionQueue = run.catch(() => undefined);
     return run;
   });

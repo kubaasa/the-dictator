@@ -15,7 +15,7 @@ export interface DictatorAPI {
   onRecordingStateChanged: (callback: (state: RecordingState) => void) => () => void;
 
   checkTranscriptionReady: () => Promise<{ ready: boolean; error?: string; errorType?: string }>;
-  transcribeBuffer: (audioBuffer: ArrayBuffer, sampleRate: number, id?: string, compressedAudio?: ArrayBuffer) => Promise<void>;
+  transcribeBuffer: (audioBuffer: ArrayBuffer, sampleRate: number, id?: string, compressedAudio?: ArrayBuffer, compressedIsPartial?: boolean) => Promise<void>;
   onTranscriptionResult: (callback: (result: TranscriptionResult) => void) => () => void;
   onTranscriptionError: (callback: (message: string) => void) => () => void;
 
@@ -102,8 +102,8 @@ const api: DictatorAPI = {
   },
 
   checkTranscriptionReady: () => ipcRenderer.invoke(IPC.TRANSCRIPTION_CHECK_READY),
-  transcribeBuffer: (audioBuffer, sampleRate, id, compressedAudio) =>
-    ipcRenderer.invoke(IPC.TRANSCRIPTION_START_BUFFER, audioBuffer, sampleRate, id, compressedAudio),
+  transcribeBuffer: (audioBuffer, sampleRate, id, compressedAudio, compressedIsPartial) =>
+    ipcRenderer.invoke(IPC.TRANSCRIPTION_START_BUFFER, audioBuffer, sampleRate, id, compressedAudio, compressedIsPartial),
   onTranscriptionResult: (callback) => {
     const handler = (_event: Electron.IpcRendererEvent, result: TranscriptionResult) => callback(result);
     ipcRenderer.on(IPC.TRANSCRIPTION_RESULT, handler);

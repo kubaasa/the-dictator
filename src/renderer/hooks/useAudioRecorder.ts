@@ -757,6 +757,7 @@ export function useAudioRecorder(
     isStoppingRef.current = true;
     clearWatchdog();
     setIsRecording(false);
+    const micReacquired = reacquireCountRef.current > 0;
     const elapsedMs = recordingStartTimeRef.current !== null ? Date.now() - recordingStartTimeRef.current : 0;
     const expectedMs = wiredAtRef.current !== null ? Date.now() - wiredAtRef.current : elapsedMs;
     wiredAtRef.current = null;
@@ -926,7 +927,7 @@ export function useAudioRecorder(
       }
     }
 
-    window.dictator.transcribeBuffer(pcm, sampleRate, snapshotRecordingId, compressedAudio)
+    window.dictator.transcribeBuffer(pcm, sampleRate, snapshotRecordingId, compressedAudio, micReacquired && !recovered)
       .catch((err: unknown) => {
         log.error('transcribeBuffer failed:', err);
         // Reset recording state so UI doesn't stay stuck in transcribing/processing

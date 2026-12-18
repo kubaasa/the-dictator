@@ -5,6 +5,7 @@ export interface SpeechMetrics {
   trailingSilenceSeconds: number;
   rms: number;
   peak: number;
+  speechThreshold: number;
 }
 
 export interface TranscriptSegment {
@@ -20,6 +21,13 @@ export interface NoSpeechStats {
 }
 
 export const SPEECH_FRAME_RMS = 0.02;
+export const QUIET_RECORDING_SPEECH_RATIO = 0.25;
+export const QUIET_NOISE_FLOOR_QUANTILE = 0.1;
+export const QUIET_SPEECH_LEVEL_QUANTILE = 0.95;
+export const QUIET_NOISE_FLOOR_FACTOR = 4;
+export const QUIET_SPEECH_LEVEL_FACTOR = 0.2;
+export const QUIET_MIN_FRAME_RMS = 0.003;
+export const QUIET_MIN_RUN_FRAMES = 3;
 export const MIN_SPEECH_SECONDS = 0.1;
 export const CREDITS_MAX_SPEECH_SECONDS = 1.0;
 export const LOW_CONFIDENCE_LOGPROB = -0.8;
@@ -71,14 +79,49 @@ export function cutTrailingSilence(samples: Float32Array, sampleRate: number, me
   return samples.subarray(0, Math.min(samples.length, Math.round(keepSeconds * sampleRate)));
 }
 
-export function measureSpeech(samples: Float32Array, sampleRate: number): SpeechMetrics {
-  const frame = Math.max(1, Math.round(sampleRate * FRAME_SECONDS));
-  let sumSquares = 0;
-  let peak = 0;
+interface FrameScan {
+  speechFrames: number;
+  longestRun: number;
+  lastSpeechFrame: number;
+}
+
+function scanFrames(frameRms: Float64Array, threshold: number, minRun: number): FrameScan {
   let speechFrames = 0;
   let run = 0;
   let longestRun = 0;
-  let lastSpeechEnd = 0;
+  let lastSpeechFrame = 0;
+  for (let i = 0; i < frameRms.length; i++) {
+    if (frameRms[i] > threshold) {
+      run++;
+      lastSpeechFrame = i + 1;
+      if (run === minRun) speechFrames += minRun;
+      else if (run > minRun) speechFrames++;
+      if (run >= minRun && run > longestRun) longestRun = run;
+    } else {
+      run = 0;
+    }
+  }
+  return { speechFrames, longestRun, lastSpeechFrame };
+}
+
+function quantile(sorted: Float64Array, q: number): number {
+  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+}
+
+function quietSpeechThreshold(frameRms: Float64Array): number {
+  const sorted = frameRms.slice().sort();
+  return Math.max(
+    QUIET_MIN_FRAME_RMS,
+    QUIET_NOISE_FLOOR_FACTOR * quantile(sorted, QUIET_NOISE_FLOOR_QUANTILE),
+    QUIET_SPEECH_LEVEL_FACTOR * quantile(sorted, QUIET_SPEECH_LEVEL_QUANTILE),
+  );
+}
+
+export function measureSpeech(samples: Float32Array, sampleRate: number): SpeechMetrics {
+  const frame = Math.max(1, Math.round(sampleRate * FRAME_SECONDS));
+  const frameRms = new Float64Array(Math.floor(samples.length / frame));
+  let sumSquares = 0;
+  let peak = 0;
   for (let start = 0; start < samples.length; start += frame) {
     const end = Math.min(start + frame, samples.length);
     let frameSum = 0;
@@ -89,22 +132,32 @@ export function measureSpeech(samples: Float32Array, sampleRate: number): Speech
       if (abs > peak) peak = abs;
     }
     sumSquares += frameSum;
-    if (end - start === frame && Math.sqrt(frameSum / frame) > SPEECH_FRAME_RMS) {
-      speechFrames++;
-      run++;
-      lastSpeechEnd = end;
-      if (run > longestRun) longestRun = run;
-    } else {
-      run = 0;
+    if (end - start === frame) frameRms[start / frame] = Math.sqrt(frameSum / frame);
+  }
+
+  let scan = scanFrames(frameRms, SPEECH_FRAME_RMS, 1);
+  let speechThreshold = SPEECH_FRAME_RMS;
+  if (frameRms.length > 0 && scan.speechFrames < frameRms.length * QUIET_RECORDING_SPEECH_RATIO) {
+    const quietThreshold = quietSpeechThreshold(frameRms);
+    if (quietThreshold < SPEECH_FRAME_RMS) {
+      const quiet = scanFrames(frameRms, quietThreshold, QUIET_MIN_RUN_FRAMES);
+      scan = {
+        speechFrames: Math.max(scan.speechFrames, quiet.speechFrames),
+        longestRun: Math.max(scan.longestRun, quiet.longestRun),
+        lastSpeechFrame: Math.max(scan.lastSpeechFrame, quiet.lastSpeechFrame),
+      };
+      speechThreshold = quietThreshold;
     }
   }
+
   return {
     durationSeconds: samples.length / sampleRate,
-    speechSeconds: speechFrames * FRAME_SECONDS,
-    longestSpeechRunSeconds: longestRun * FRAME_SECONDS,
-    trailingSilenceSeconds: (samples.length - lastSpeechEnd) / sampleRate,
+    speechSeconds: scan.speechFrames * FRAME_SECONDS,
+    longestSpeechRunSeconds: scan.longestRun * FRAME_SECONDS,
+    trailingSilenceSeconds: (samples.length - scan.lastSpeechFrame * frame) / sampleRate,
     rms: samples.length > 0 ? Math.sqrt(sumSquares / samples.length) : 0,
     peak,
+    speechThreshold,
   };
 }
 

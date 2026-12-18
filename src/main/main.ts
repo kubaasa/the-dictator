@@ -156,6 +156,10 @@ let isPostInstallLaunch = false;
 let mainWindow: BrowserWindow | null = null;
 let overlayWindow: BrowserWindow | null = null;
 setIpcWindows(() => mainWindow, () => overlayWindow);
+
+function liveOverlayWindow(): BrowserWindow | null {
+  return overlayWindow && !overlayWindow.isDestroyed() ? overlayWindow : null;
+}
 let currentState: RecordingState = 'idle';
 let overlayHideTimeout: ReturnType<typeof setTimeout> | null = null;
 let historyService: HistoryService | null = null;
@@ -395,6 +399,12 @@ function createOverlayWindow(): BrowserWindow {
 
   win.on('unresponsive', () => log.warn('overlay window unresponsive'));
 
+  win.on('closed', () => {
+    if (overlayWindow !== win) return;
+    overlayWindow = null;
+    if (!isQuitting) log.warn('overlay window closed unexpectedly, it is recreated at the next recording start');
+  });
+
   return win;
 }
 
@@ -467,6 +477,11 @@ function broadcastState(state: RecordingState): void {
   }
 
   trayManager.updateRecordingState(state);
+
+  if (state === 'initializing' && !isQuitting && !liveOverlayWindow()) {
+    log.warn('overlay window missing at recording start, recreating');
+    overlayWindow = createOverlayWindow();
+  }
 
   // Manage overlay visibility BEFORE sending the state event, so the renderer starts
   // its enter animation inside a window that is already shown and composited.
@@ -561,7 +576,7 @@ function setupRecordingIpc(): void {
   guardedIpc.on(IPC.VOICE_ACTIVITY, (_, level: unknown, bands?: unknown) => {
     if (typeof level !== 'number' || !Number.isFinite(level)) return;
     if (bands != null && !isVoiceBands(bands)) return;
-    overlayWindow?.webContents.send(IPC.VOICE_ACTIVITY, level, bands);
+    liveOverlayWindow()?.webContents.send(IPC.VOICE_ACTIVITY, level, bands);
   });
 
   guardedIpc.handle(IPC.RECORDING_STATE_CHANGED, () => {
@@ -795,7 +810,7 @@ app.on('ready', () => {
     }
   });
 
-  registerIpcHandlers(store, transcriptionService, broadcastState, pasteService, aiService, hotkeyService, () => overlayWindow, historyService, () => currentState, updateService, (enabled) => {
+  registerIpcHandlers(store, transcriptionService, broadcastState, pasteService, aiService, hotkeyService, liveOverlayWindow, historyService, () => currentState, updateService, (enabled) => {
     syncAutoStart(enabled);
     trayManager.setAutoStart(enabled);
   }, (enabled) => {
