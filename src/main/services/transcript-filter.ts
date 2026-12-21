@@ -16,6 +16,7 @@ export interface TranscriptSegment {
 }
 
 export interface NoSpeechStats {
+  min: number;
   max: number;
   mean: number;
 }
@@ -33,6 +34,7 @@ export const CREDITS_MAX_SPEECH_SECONDS = 1.0;
 export const LOW_CONFIDENCE_LOGPROB = -0.8;
 export const SHORT_COMMAND_MAX_WORDS = 2;
 export const SHORT_COMMAND_LOGPROB = -0.9;
+export const NO_SPEECH_PROB = 0.5;
 export const WHISPER_WINDOW_SECONDS = 30;
 export const EMPTY_TAIL_WINDOW_SILENCE_SECONDS = 1.0;
 export const TRAILING_KEEP_SECONDS = 0.35;
@@ -47,9 +49,14 @@ export function noSpeechStats(segments: TranscriptSegment[] | undefined): NoSpee
   const probs = (segments ?? []).map((s) => s.no_speech_prob).filter((p): p is number => typeof p === 'number');
   if (probs.length === 0) return null;
   return {
+    min: Math.min(...probs),
     max: Math.max(...probs),
     mean: probs.reduce((a, b) => a + b, 0) / probs.length,
   };
+}
+
+export function isNoSpeech(stats: NoSpeechStats | null): boolean {
+  return stats !== null && stats.min >= NO_SPEECH_PROB;
 }
 
 export function meanSegmentLogprob(segments: TranscriptSegment[] | undefined): number | null {

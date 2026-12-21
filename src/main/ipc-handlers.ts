@@ -21,11 +21,12 @@ import { HistoryService } from './services/history.service';
 import { UpdateService } from './services/update.service';
 import { deleteApiKey, getApiKey, setApiKey, stripApiKeyFields, toRendererSettings } from './services/secure-storage';
 import {
-  measureSpeech, isNoiseTag, isCreditsOnly, isLowConfidence, hasEmptyTailWindow, cutTrailingSilence, stripTrailingCredits, countWords,
+  measureSpeech, isNoiseTag, isCreditsOnly, isLowConfidence, isNoSpeech, hasEmptyTailWindow, cutTrailingSilence, stripTrailingCredits, countWords,
   MIN_SPEECH_SECONDS, CREDITS_MAX_SPEECH_SECONDS, type NoSpeechStats,
 } from './services/transcript-filter';
 import { applyVocabularyReplacements, selectTriggeredEntries } from './services/vocabulary';
 import { stripUnsafeChars, textForPasteTarget } from './services/paste-text';
+import { formatBareNumber } from './services/bare-number';
 import Store from 'electron-store';
 import { DEFAULT_SETTINGS, LEGACY_PROMPT_TAIL, PROMPT_PLAIN_TEXT_TAIL } from '../shared/types';
 
@@ -300,6 +301,13 @@ export function registerIpcHandlers(
     // Vocabulary runs before AI so the model sees the intended spellings instead of
     // "correcting" the trigger phrase; a second pass only if the model rewrote the text.
     const vocabText = runVocabulary(speechText, vocabEntries, 1);
+    const bareNumber = formatBareNumber(vocabText);
+    if (bareNumber !== null) {
+      if (bareNumber !== vocabText) {
+        log.info('Bare number written as digits (id=%s): "%s" -> "%s"', entryId, dictatedText(vocabText), dictatedText(bareNumber));
+      }
+      return bareNumber;
+    }
     let text: string;
     try {
       let aiTimeoutId: ReturnType<typeof setTimeout>;
@@ -384,7 +392,7 @@ export function registerIpcHandlers(
       }
 
       const rawText = whisper.text;
-      if (!rawText || isNoiseTag(rawText)) throw new Error('No speech detected in this recording.');
+      if (!rawText || isNoiseTag(rawText) || isNoSpeech(whisper.noSpeech)) throw new Error('No speech detected in this recording.');
       const text = await finalizeText(rawText, id, (store.get('vocabulary') as VocabularyEntry[]) ?? []);
       const aiEnabled = (store.get('dictation.aiPostProcessing') as boolean) ?? true;
       const promptLabel = aiService.getPromptLabel();
@@ -837,7 +845,8 @@ export function registerIpcHandlers(
       const { text: rawText, avgLogprob, noSpeech } = whisper;
 
       const vocabEntries = (store.get('vocabulary') as VocabularyEntry[]) ?? [];
-      const lowConfidence = !!rawText && isLowConfidence(rawText, avgLogprob);
+      const silent = !!rawText && isNoSpeech(noSpeech);
+      const lowConfidence = !silent && !!rawText && isLowConfidence(rawText, avgLogprob);
       const vocabularyHit = lowConfidence && selectTriggeredEntries(rawText, vocabEntries).length > 0;
       if (vocabularyHit) {
         log.info(
@@ -861,17 +870,19 @@ export function registerIpcHandlers(
       }
 
       const creditsLike = !!rawText && isCreditsOnly(rawText);
-      if (creditsLike && metrics.speechSeconds >= CREDITS_MAX_SPEECH_SECONDS) {
+      if (creditsLike && !silent && metrics.speechSeconds >= CREDITS_MAX_SPEECH_SECONDS) {
         log.info('Credits-like transcript kept (id=%s speech=%ss): "%s"', entryId, metrics.speechSeconds.toFixed(2), dictatedText(rawText));
       }
-      if (!rawText || isNoiseTag(rawText) || (creditsLike && metrics.speechSeconds < CREDITS_MAX_SPEECH_SECONDS)) {
+      if (!rawText || isNoiseTag(rawText) || silent || (creditsLike && metrics.speechSeconds < CREDITS_MAX_SPEECH_SECONDS)) {
         log.info(
           'Whisper returned empty or hallucinated text: "%s" (id=%s speech=%ss longestRun=%ss noSpeech=%s) — skipping',
           dictatedText(rawText ?? ''), entryId, metrics.speechSeconds.toFixed(2), metrics.longestSpeechRunSeconds.toFixed(2), formatNoSpeech(noSpeech),
         );
-        const noSpeechMsg = creditsLike
-          ? `No speech detected. Rejected hallucinated text: "${rawText}"`
-          : 'No speech detected. The recording contained only silence or background noise.';
+        if (creditsLike || (silent && !isNoiseTag(rawText))) {
+          setTranscriptionState('idle');
+          return;
+        }
+        const noSpeechMsg = 'No speech detected. The recording contained only silence or background noise.';
         for (const win of BrowserWindow.getAllWindows()) {
           win.webContents.send(IPC.NOTIFICATION_ERROR, noSpeechMsg);
         }
