@@ -4,6 +4,19 @@ Release notes are kept in plain text so they render correctly in the in-app
 update window (electron-updater shows the GitHub release body verbatim — no
 Markdown or HTML formatting).
 
+## 3.0.2
+
+- Fixed: a short recording with no speech could paste "Dziękuję." or
+  "Dzięki.". Such recordings are now dropped without a message.
+- New: a dictation that is a single number is written in digits without a
+  full stop, for example "2" instead of "Dwa.".
+- Fixed: when the daily limit of the free Groq plan is reached, the app
+  switches to a second speech model instead of failing.
+- New: a recording that could not be transcribed is kept in History with a
+  Retry button.
+- Improved: the rate limit message says when dictation will be available
+  again.
+
 ## 3.0.1
 
 - Fixed: with a quiet microphone the app rejected real speech as "Audio
