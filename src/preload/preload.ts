@@ -49,6 +49,7 @@ export interface DictatorAPI {
     search: (query: string) => Promise<{ success: boolean; data: RecordingEntry[]; error?: string }>;
     clearAll: () => Promise<{ success: boolean; deleted?: number; audioErrors?: number; error?: string }>;
     migrate: (entries: RecordingEntry[]) => Promise<{ success: boolean; added?: number; skipped?: number; error?: string }>;
+    retry: (id: string) => Promise<{ success: boolean; data?: RecordingEntry; error?: string }>;
   };
 
   ai: {
@@ -174,6 +175,7 @@ const api: DictatorAPI = {
     search: (query) => ipcRenderer.invoke(IPC.HISTORY_SEARCH, query),
     clearAll: () => ipcRenderer.invoke(IPC.HISTORY_CLEAR_ALL),
     migrate: (entries) => ipcRenderer.invoke(IPC.HISTORY_MIGRATE, entries),
+    retry: (id) => ipcRenderer.invoke(IPC.HISTORY_RETRY, id),
   },
 
   ai: {

@@ -82,6 +82,23 @@ function RawText({ raw, text }: { raw: string; text: string }) {
   );
 }
 
+function RetryIcon({ className }: { className: string }) {
+  return (
+    <svg className={className} fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" aria-hidden="true">
+      <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12a7.5 7.5 0 0 1 12.8-5.3L19.5 9M19.5 4.5V9H15M19.5 12a7.5 7.5 0 0 1-12.8 5.3L4.5 15M4.5 19.5V15H9" />
+    </svg>
+  );
+}
+
+function Spinner({ className }: { className: string }) {
+  return (
+    <svg className={`animate-spin ${className}`} fill="none" viewBox="0 0 24 24" aria-hidden="true">
+      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2" />
+      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8V0C5.373 0 0 5.373 0 12h4Z" />
+    </svg>
+  );
+}
+
 interface RecordingItemProps {
   entry: RecordingEntry;
   isExpanded: boolean;
@@ -89,9 +106,16 @@ interface RecordingItemProps {
   onDelete: (id: string) => void;
   deleteError: string | null;
   isDeleting: boolean;
+  onRetry: (id: string) => void;
+  retryError: string | null;
+  isRetrying: boolean;
+  retryDisabled: boolean;
 }
 
-function RecordingItem({ entry, isExpanded, onToggle, onDelete, deleteError, isDeleting }: RecordingItemProps) {
+function RecordingItem({
+  entry, isExpanded, onToggle, onDelete, deleteError, isDeleting, onRetry, retryError, isRetrying, retryDisabled,
+}: RecordingItemProps) {
+  const failed = entry.error !== undefined;
   const hasRaw = !!entry.rawText && entry.rawText !== entry.text;
   const rawWords = entry.rawWordCount || entry.wordCount;
   const wpm = entry.durationSeconds >= 1 ? Math.round(rawWords / (entry.durationSeconds / 60)) : null;
@@ -109,16 +133,44 @@ function RecordingItem({ entry, isExpanded, onToggle, onDelete, deleteError, isD
           }`}
         >
           <span className="w-10 shrink-0 font-mono text-xs text-text-muted">{formatTime(entry.date)}</span>
-          <span className="min-w-0 flex-1 truncate text-[13px] text-text">{isExpanded ? '' : entry.text}</span>
+          {failed ? (
+            <span className="flex min-w-0 flex-1 items-center gap-2 truncate text-[13px] text-text-muted">
+              {!isExpanded && (isRetrying ? (
+                <>
+                  <Spinner className="h-3.5 w-3.5 shrink-0" />
+                  Transcribing...
+                </>
+              ) : (
+                <>
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
+                  Not transcribed
+                </>
+              ))}
+            </span>
+          ) : (
+            <span className="min-w-0 flex-1 truncate text-[13px] text-text">{isExpanded ? '' : entry.text}</span>
+          )}
           {entry.appName && (
             <span className="max-w-[130px] shrink-0 truncate text-xs text-text-dim">{entry.appName}</span>
           )}
           <span className="w-9 shrink-0 text-right font-mono text-xs text-text-dim">{formatDuration(entry.durationSeconds)}</span>
         </button>
 
-        {!isExpanded && (
+        {!isExpanded && !isRetrying && (
           <div className="absolute right-2.5 top-1/2 -translate-y-1/2 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
-            <CopyButton text={entry.text} stopPropagation iconOnly />
+            {failed ? (
+              <button
+                onClick={() => onRetry(entry.id)}
+                disabled={retryDisabled}
+                aria-label="Retry transcription"
+                title="Retry"
+                className="flex items-center justify-center rounded-md p-1.5 text-text-dim transition-colors hover:bg-border hover:text-text disabled:cursor-wait disabled:opacity-50"
+              >
+                <RetryIcon className="h-4 w-4" />
+              </button>
+            ) : (
+              <CopyButton text={entry.text} stopPropagation iconOnly />
+            )}
           </div>
         )}
       </div>
@@ -129,9 +181,13 @@ function RecordingItem({ entry, isExpanded, onToggle, onDelete, deleteError, isD
       >
         <div className="overflow-hidden" inert={!isExpanded}>
           <div className="flex flex-col gap-3 pb-3.5 pl-[70px] pr-4">
-            <p className="max-h-48 select-text overflow-y-auto whitespace-pre-wrap text-sm leading-relaxed text-text">
-              {entry.text}
-            </p>
+            {failed ? (
+              <p className="select-text text-sm leading-relaxed text-text-muted">{entry.error}</p>
+            ) : (
+              <p className="max-h-48 select-text overflow-y-auto whitespace-pre-wrap text-sm leading-relaxed text-text">
+                {entry.text}
+              </p>
+            )}
 
             {hasRaw && (
               <div className="flex flex-col gap-1.5 border-t border-border pt-3">
@@ -144,15 +200,32 @@ function RecordingItem({ entry, isExpanded, onToggle, onDelete, deleteError, isD
               </div>
             )}
 
+            {retryError && (
+              <p className="text-xs text-accent-strong" role="alert">{retryError}</p>
+            )}
+
             {deleteError && (
               <p className="text-xs text-accent-strong" role="alert">{deleteError}</p>
             )}
 
             <div className="flex items-center gap-2 border-t border-border pt-3">
-              <CopyButton text={entry.text} />
-              {hasRaw && <CopyButton text={entry.rawText ?? ''} label="Copy raw" variant="ghost" />}
+              {failed ? (
+                <button
+                  onClick={() => onRetry(entry.id)}
+                  disabled={retryDisabled}
+                  className="flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border-strong bg-surface-hover px-2.5 text-xs font-medium text-text transition-colors hover:border-text-dim disabled:cursor-wait disabled:opacity-60"
+                >
+                  {isRetrying ? <Spinner className="h-3.5 w-3.5" /> : <RetryIcon className="h-3.5 w-3.5" />}
+                  {isRetrying ? 'Transcribing...' : 'Retry'}
+                </button>
+              ) : (
+                <>
+                  <CopyButton text={entry.text} />
+                  {hasRaw && <CopyButton text={entry.rawText ?? ''} label="Copy raw" variant="ghost" />}
+                </>
+              )}
               <span className="ml-auto font-mono text-[11px] text-text-dim">
-                {entry.wordCount} words{wpm !== null && ` · ${wpm} wpm`}
+                {!failed && `${entry.wordCount} words${wpm !== null ? ` · ${wpm} wpm` : ''}`}
               </span>
               <ConfirmDeleteButton
                 key={isExpanded ? 'open' : 'closed'}
@@ -183,6 +256,8 @@ export function HistoryPage() {
   const [loadTimedOut, setLoadTimedOut] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<{ id: string; msg: string } | null>(null);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState<{ id: string; msg: string } | null>(null);
   const [hasMore, setHasMore] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [totalCount, setTotalCount] = useState<number | null>(null);
@@ -271,12 +346,17 @@ export function HistoryPage() {
   }, [loadAll]);
 
   useEffect(() => {
-    const unsub = window.dictator.onTranscriptionResult(() => {
+    const reload = () => {
       if (!searchQueryRef.current.trim()) {
         loadAll();
       }
-    });
-    return unsub;
+    };
+    const unsubResult = window.dictator.onTranscriptionResult(reload);
+    const unsubError = window.dictator.onTranscriptionError(reload);
+    return () => {
+      unsubResult();
+      unsubError();
+    };
   }, [loadAll]);
 
   const handleSearchChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
@@ -327,6 +407,26 @@ export function HistoryPage() {
       setDeleteError({ id, msg });
     } finally {
       setDeletingId(null);
+    }
+  }, []);
+
+  const handleRetry = useCallback(async (id: string) => {
+    setRetryingId(id);
+    setRetryError(null);
+    try {
+      const result = await window.dictator.history.retry(id);
+      const transcribed = result.data;
+      if (result.success && transcribed) {
+        setRecordings((prev) => prev.map((r) => (r.id === id ? transcribed : r)));
+      } else {
+        setRetryError({ id, msg: result.error ?? 'Retry failed' });
+        setExpandedId(id);
+      }
+    } catch (err) {
+      setRetryError({ id, msg: err instanceof Error ? err.message : String(err) });
+      setExpandedId(id);
+    } finally {
+      setRetryingId(null);
     }
   }, []);
 
@@ -442,6 +542,10 @@ export function HistoryPage() {
                         onDelete={handleDelete}
                         deleteError={deleteError?.id === entry.id ? deleteError.msg : null}
                         isDeleting={deletingId === entry.id}
+                        onRetry={handleRetry}
+                        retryError={retryError?.id === entry.id ? retryError.msg : null}
+                        isRetrying={retryingId === entry.id}
+                        retryDisabled={retryingId !== null}
                       />
                     ))}
                   </div>

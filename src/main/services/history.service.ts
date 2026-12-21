@@ -44,7 +44,8 @@ export class HistoryService {
         duration_seconds REAL DEFAULT 0,
         app_name TEXT,
         audio_path TEXT,
-        mode TEXT
+        mode TEXT,
+        error TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_recordings_date ON recordings(date DESC);
     `);
@@ -72,6 +73,9 @@ export class HistoryService {
     if (!columns.some((c) => c.name === 'raw_text')) {
       target.exec('ALTER TABLE recordings ADD COLUMN raw_text TEXT');
     }
+    if (!columns.some((c) => c.name === 'error')) {
+      target.exec('ALTER TABLE recordings ADD COLUMN error TEXT');
+    }
   }
 
   add(entry: RecordingEntry): void {
@@ -80,8 +84,8 @@ export class HistoryService {
     log.debug('Adding entry:', entry.id);
     this.db.prepare(`
       INSERT OR REPLACE INTO recordings
-        (id, date, text, raw_text, word_count, raw_word_count, duration_seconds, app_name, audio_path, mode)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, date, text, raw_text, word_count, raw_word_count, duration_seconds, app_name, audio_path, mode, error)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       entry.id,
       entry.date,
@@ -93,7 +97,14 @@ export class HistoryService {
       entry.appName ?? null,
       entry.audioPath ?? null,
       entry.mode ?? null,
+      entry.error ?? null,
     );
+  }
+
+  getById(id: string): RecordingEntry | null {
+    this.ensureOpen();
+    const row = this.db.prepare('SELECT * FROM recordings WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.rowToEntry(row) : null;
   }
 
   getCount(): number {
@@ -111,6 +122,7 @@ export class HistoryService {
         COALESCE(SUM(raw_word_count), 0) as total_raw_words,
         COALESCE(SUM(duration_seconds), 0) as total_seconds
       FROM recordings
+      WHERE error IS NULL
     `).get() as {
       total_recordings: number;
       total_words: number;
@@ -280,6 +292,7 @@ export class HistoryService {
       appName: (row.app_name as string | null) ?? undefined,
       audioPath: (row.audio_path as string | null) ?? undefined,
       mode: (row.mode as string | null) ?? undefined,
+      error: (row.error as string | null) ?? undefined,
     };
   }
 }

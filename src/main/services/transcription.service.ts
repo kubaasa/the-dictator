@@ -1,11 +1,11 @@
-import OpenAI, { toFile } from 'openai';
+import OpenAI, { toFile, type Uploadable } from 'openai';
 import type { AppSettings } from '../../shared/types';
 import { app } from 'electron';
 import Store from 'electron-store';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { getApiKey } from './secure-storage';
-import { mapValidationError } from './api-errors';
+import { mapValidationError, rateLimitInfo, RateLimitError, type RateLimitInfo } from './api-errors';
 import { meanSegmentLogprob, noSpeechStats, type NoSpeechStats } from './transcript-filter';
 import logger from './logger';
 
@@ -15,6 +15,7 @@ export interface TranscriptionResult {
   text: string;
   avgLogprob: number | null;
   noSpeech: NoSpeechStats | null;
+  model: string | null;
 }
 
 type AudioBytes = ArrayBuffer | Buffer;
@@ -45,7 +46,7 @@ async function withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal, maxAttem
       lastError = err;
       if (signal?.aborted) throw err;
       const status = (err as { status?: number }).status;
-      if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429) throw err;
+      if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408) throw err;
       if (attempt < maxAttempts) {
         log.warn('Retry attempt %d/%d after error:', attempt, maxAttempts, err instanceof Error ? err.message : err);
         await new Promise((r) => setTimeout(r, delayMs));
@@ -100,6 +101,8 @@ function getDtypeForModel(modelId: string): typeof QUANTIZED_DTYPE | undefined {
 // causing ENOTDIR when the library tried to create the cache directory.
 const MODELS_CACHE_DIR = path.join(app.getPath('userData'), 'models');
 const GROQ_WHISPER_MODEL = 'whisper-large-v3';
+const GROQ_FALLBACK_MODEL = 'whisper-large-v3-turbo';
+const DEFAULT_RATE_LIMIT_BLOCK_SECONDS = 60;
 
 // Capture the pristine global.fetch once at module load — never lost even if overrides overlap.
 const pristineFetch = global.fetch;
@@ -114,6 +117,7 @@ export class TranscriptionService {
   private loadingPromise: Promise<void> | null = null;
   private groqClient: OpenAI | null = null;
   private groqClientKey: string | null = null;
+  private primaryLimit: { until: number; info: RateLimitInfo } | null = null;
   private transcriptionCount = 0;
   private static readonly PIPELINE_RESET_INTERVAL = 8;
 
@@ -348,43 +352,65 @@ export class TranscriptionService {
   // transcription via applyVocabularyReplacements (ipc-handlers.ts).
   private async transcribeGroqFromBuffer(audioBuffer: AudioBytes, sampleRate: number, signal?: AbortSignal): Promise<TranscriptionResult> {
     return withRetry(async () => {
-      const client = this.getGroqClient();
-      const language = (this.store.get('transcription.language') as string) ?? 'auto';
-
       const float32 = ipcBufferToFloat32(audioBuffer);
       const wavBuffer = encodeWavFast(float32, sampleRate);
-      const file = await toFile(wavBuffer, 'audio.wav', { type: 'audio/wav' });
-
-      const response = await client.audio.transcriptions.create({
-        model: GROQ_WHISPER_MODEL,
-        file,
-        response_format: 'verbose_json',
-        temperature: 0,
-        ...(language !== 'auto' && { language }),
-      }, { signal });
-
-      return { text: response.text.trim(), avgLogprob: meanSegmentLogprob(response.segments), noSpeech: noSpeechStats(response.segments) };
+      return this.requestGroq(await toFile(wavBuffer, 'audio.wav', { type: 'audio/wav' }), signal);
     }, signal);
   }
 
-  private async transcribeGroqFromCompressed(compressedAudio: AudioBytes, signal?: AbortSignal): Promise<TranscriptionResult> {
+  async transcribeGroqFromCompressed(compressedAudio: AudioBytes, signal?: AbortSignal): Promise<TranscriptionResult> {
     return withRetry(async () => {
-      const client = this.getGroqClient();
-      const language = (this.store.get('transcription.language') as string) ?? 'auto';
-
       const buf = Buffer.isBuffer(compressedAudio) ? compressedAudio : Buffer.from(compressedAudio);
-      const file = await toFile(buf, 'audio.webm', { type: 'audio/webm' });
-
-      const response = await client.audio.transcriptions.create({
-        model: GROQ_WHISPER_MODEL,
-        file,
-        response_format: 'verbose_json',
-        temperature: 0,
-        ...(language !== 'auto' && { language }),
-      }, { signal });
-
-      return { text: response.text.trim(), avgLogprob: meanSegmentLogprob(response.segments), noSpeech: noSpeechStats(response.segments) };
+      return this.requestGroq(await toFile(buf, 'audio.webm', { type: 'audio/webm' }), signal);
     }, signal);
+  }
+
+  private async requestGroq(file: Uploadable, signal?: AbortSignal): Promise<TranscriptionResult> {
+    if (this.primaryLimit && Date.now() >= this.primaryLimit.until) this.primaryLimit = null;
+
+    if (!this.primaryLimit) {
+      try {
+        return await this.requestGroqModel(GROQ_WHISPER_MODEL, file, signal);
+      } catch (err) {
+        const info = rateLimitInfo(err);
+        if (!info) throw err;
+        const blockSeconds = info.retryAfterSeconds ?? DEFAULT_RATE_LIMIT_BLOCK_SECONDS;
+        this.primaryLimit = { until: Date.now() + blockSeconds * 1000, info };
+        log.warn(
+          '%s is rate limited (%s, limit=%s), using %s for the next %ds',
+          GROQ_WHISPER_MODEL, info.kind ?? 'unknown', info.limit ?? 'n/a', GROQ_FALLBACK_MODEL, Math.ceil(blockSeconds),
+        );
+      }
+    }
+
+    try {
+      return await this.requestGroqModel(GROQ_FALLBACK_MODEL, file, signal);
+    } catch (err) {
+      const fallback = rateLimitInfo(err);
+      if (!fallback) throw err;
+      const primary = this.primaryLimit;
+      const primaryWait = primary ? Math.max(0, (primary.until - Date.now()) / 1000) : null;
+      const soonest = primary && primaryWait !== null && (fallback.retryAfterSeconds === null || primaryWait < fallback.retryAfterSeconds)
+        ? { ...primary.info, retryAfterSeconds: primaryWait }
+        : fallback;
+      log.warn('%s is rate limited too (%s, limit=%s)', GROQ_FALLBACK_MODEL, fallback.kind ?? 'unknown', fallback.limit ?? 'n/a');
+      throw new RateLimitError(soonest, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async requestGroqModel(model: string, file: Uploadable, signal?: AbortSignal): Promise<TranscriptionResult> {
+    const client = this.getGroqClient();
+    const language = (this.store.get('transcription.language') as string) ?? 'auto';
+
+    const response = await client.audio.transcriptions.create({
+      model,
+      file,
+      response_format: 'verbose_json',
+      temperature: 0,
+      ...(language !== 'auto' && { language }),
+    }, { signal });
+
+    return { text: response.text.trim(), avgLogprob: meanSegmentLogprob(response.segments), noSpeech: noSpeechStats(response.segments), model };
   }
 
   private async transcribeLocalFromBuffer(audioBuffer: AudioBytes, sampleRate: number): Promise<TranscriptionResult> {
@@ -436,7 +462,7 @@ export class TranscriptionService {
       this.loadFromCache(modelId).catch((e) => log.warn('Background model reload failed:', e));
     }
 
-    return { text, avgLogprob: null, noSpeech: null };
+    return { text, avgLogprob: null, noSpeech: null, model: null };
   }
 
   private async loadFromCache(overrideModelId?: string): Promise<void> {
@@ -530,7 +556,7 @@ function normalizeAudio(samples: Float32Array, targetPeak = 0.9): Float32Array {
   return out;
 }
 
-function ipcBufferToFloat32(buffer: AudioBytes): Float32Array {
+export function ipcBufferToFloat32(buffer: AudioBytes): Float32Array {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
   return new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
 }
@@ -555,7 +581,7 @@ function resampleFloat32(samples: Float32Array, fromRate: number, toRate: number
  * Fast WAV encoder using Buffer + Int16Array bulk write instead of per-sample DataView.
  * ~3-5x faster than DataView.setInt16() for large audio buffers.
  */
-function encodeWavFast(samples: Float32Array, sampleRate: number): Buffer {
+export function encodeWavFast(samples: Float32Array, sampleRate: number): Buffer {
   const dataLength = samples.length * 2;
   const buf = Buffer.alloc(44 + dataLength);
 
@@ -582,4 +608,17 @@ function encodeWavFast(samples: Float32Array, sampleRate: number): Buffer {
   Buffer.from(pcm.buffer).copy(buf, 44);
 
   return buf;
+}
+
+const WAV_HEADER_BYTES = 44;
+
+export function decodeWav(wav: Buffer): { samples: Float32Array; sampleRate: number } {
+  if (wav.length < WAV_HEADER_BYTES || wav.toString('ascii', 0, 4) !== 'RIFF' || wav.toString('ascii', 8, 12) !== 'WAVE') {
+    throw new Error('Not a WAV file');
+  }
+  const samples = new Float32Array(Math.floor((wav.length - WAV_HEADER_BYTES) / 2));
+  for (let i = 0; i < samples.length; i++) {
+    samples[i] = wav.readInt16LE(WAV_HEADER_BYTES + i * 2) / 0x8000;
+  }
+  return { samples, sampleRate: wav.readUInt32LE(24) };
 }

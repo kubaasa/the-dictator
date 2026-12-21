@@ -39,6 +39,7 @@ export const IPC = {
   HISTORY_SEARCH: 'history:search',
   HISTORY_CLEAR_ALL: 'history:clear-all',
   HISTORY_MIGRATE: 'history:migrate',
+  HISTORY_RETRY: 'history:retry',
 
   AUDIO_SAVE: 'audio:save',
 

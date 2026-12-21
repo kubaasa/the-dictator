@@ -25,6 +25,7 @@ export interface RecordingEntry {
   appName?: string;
   audioPath?: string;
   mode?: string;
+  error?: string;
 }
 
 export interface HistoryStats {

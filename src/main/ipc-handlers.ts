@@ -12,7 +12,8 @@ const log = logger.scope('IPC');
 import type {
   ApiKeyProvider, AppSettings, RendererSettings, SettingsPatch, RecordingState, WidgetType, RecordingEntry, VocabularyEntry,
 } from '../shared/types';
-import { TranscriptionService, type TranscriptionResult } from './services/transcription.service';
+import { TranscriptionService, decodeWav, encodeWavFast, ipcBufferToFloat32, type TranscriptionResult } from './services/transcription.service';
+import { describeRateLimit, rateLimitReason, RateLimitError } from './services/api-errors';
 import { PasteService } from './services/paste.service';
 import { AIService } from './services/ai.service';
 import { HotkeyService } from './services/hotkey.service';
@@ -37,6 +38,7 @@ function sanitizeId(id: string): string {
 }
 
 function formatApiError(err: unknown): string {
+  if (err instanceof RateLimitError) return describeRateLimit(err.info);
   const status = (err as { status?: number }).status;
 
   // Anthropic SDK: err.error.error.message — clean inner message
@@ -53,6 +55,19 @@ function formatApiError(err: unknown): string {
   if (innerMsg) return innerMsg;
   if (err instanceof Error) return err.message;
   return String(err);
+}
+
+function failureReason(err: unknown): string {
+  return err instanceof RateLimitError ? rateLimitReason(err.info) : formatApiError(err);
+}
+
+function withSavedNote(message: string): string {
+  return `${message}${/[.!?]$/.test(message) ? '' : '.'} The recording is saved in History.`;
+}
+
+interface RetryPayload {
+  pcm: ArrayBuffer | Buffer;
+  compressed?: ArrayBuffer;
 }
 
 function describeError(err: unknown): string {
@@ -275,6 +290,123 @@ export function registerIpcHandlers(
     if (micLive()) return;
     const overlay = getOverlayWindow();
     if (overlay) overlay.webContents.send(IPC.TRANSCRIPTION_ERROR, message);
+  }
+
+  async function finalizeText(rawText: string, entryId: string, vocabEntries: VocabularyEntry[]): Promise<string> {
+    const { text: speechText, stripped } = stripTrailingCredits(rawText);
+    if (stripped) {
+      log.warn('Dropped trailing credits hallucination (id=%s): "%s"', entryId, dictatedText(stripped));
+    }
+    // Vocabulary runs before AI so the model sees the intended spellings instead of
+    // "correcting" the trigger phrase; a second pass only if the model rewrote the text.
+    const vocabText = runVocabulary(speechText, vocabEntries, 1);
+    let text: string;
+    try {
+      let aiTimeoutId: ReturnType<typeof setTimeout>;
+      text = await Promise.race([
+        aiService.process(vocabText).then((result) => {
+          clearTimeout(aiTimeoutId);
+          return result;
+        }),
+        new Promise<never>((_, reject) => {
+          aiTimeoutId = setTimeout(() => reject(new Error('AI processing timed out')), AI_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (aiErr) {
+      log.warn('AI processing failed, using raw text:', aiErr);
+      text = vocabText;
+      const aiMsg = formatApiError(aiErr);
+      for (const win of BrowserWindow.getAllWindows()) {
+        win.webContents.send(IPC.NOTIFICATION_ERROR, `AI processing failed: ${aiMsg} Using raw transcription.`);
+      }
+    }
+    if (text !== vocabText) {
+      text = runVocabulary(text, selectTriggeredEntries(speechText, vocabEntries), 2);
+    }
+    return stripUnsafeChars(text);
+  }
+
+  async function saveFailedRecording(
+    id: string, payload: RetryPayload, sampleRate: number, durationSeconds: number, reason: string,
+  ): Promise<boolean> {
+    try {
+      const bytes = payload.compressed
+        ? Buffer.from(payload.compressed)
+        : encodeWavFast(ipcBufferToFloat32(payload.pcm), sampleRate);
+      if (bytes.length > MAX_COMPRESSED_AUDIO_BYTES) {
+        log.warn('Failed recording not kept (id=%s): %s MB is over the limit', id, (bytes.length / (1024 * 1024)).toFixed(1));
+        return false;
+      }
+      const filePath = path.join(recordingsDir, `${id}.${payload.compressed ? 'webm' : 'wav'}`);
+      await fs.promises.writeFile(filePath, bytes);
+      historyService.add({
+        id, date: new Date().toISOString(), text: '', wordCount: 0, rawWordCount: 0, durationSeconds, audioPath: filePath, error: reason,
+      });
+      log.info('Failed recording kept for retry (id=%s file=%s)', id, path.basename(filePath));
+      return true;
+    } catch (saveErr) {
+      log.warn('Could not keep the failed recording (id=%s): %s', id, describeError(saveErr));
+      return false;
+    }
+  }
+
+  async function retryFailedRecording(id: string): Promise<{ success: true; data: RecordingEntry } | { success: false; error: string }> {
+    try {
+      const entry = historyService.getById(id);
+      if (!entry || entry.error === undefined) throw new Error('This recording is already transcribed.');
+      const audioPath = entry.audioPath ? path.resolve(entry.audioPath) : '';
+      if (!audioPath.startsWith(path.resolve(recordingsDir) + path.sep) || !fs.existsSync(audioPath)) {
+        throw new Error('The audio of this recording is no longer available.');
+      }
+      const isWav = audioPath.toLowerCase().endsWith('.wav');
+      const engine = (store.get('transcription.engine') as string) ?? 'local';
+      if (!isWav && engine !== 'cloud') throw new Error('This recording can be retried only with the Cloud engine.');
+
+      const file = await fs.promises.readFile(audioPath);
+      const timeoutMs = Math.min(TRANSCRIPTION_TIMEOUT_MAX_MS, Math.max(TRANSCRIPTION_TIMEOUT_MIN_MS, entry.durationSeconds * 3000));
+      const abort = new AbortController();
+      const timeoutId = setTimeout(() => abort.abort(), timeoutMs);
+      let whisper: TranscriptionResult;
+      try {
+        if (isWav) {
+          const { samples, sampleRate } = decodeWav(file);
+          whisper = await transcriptionService.transcribeFromBuffer(
+            Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength), sampleRate, undefined, abort.signal,
+          );
+        } else {
+          whisper = await transcriptionService.transcribeGroqFromCompressed(file, abort.signal);
+        }
+      } catch (transcribeErr) {
+        if (abort.signal.aborted) throw new Error(`Transcription timed out after ${Math.round(timeoutMs / 1000)}s`);
+        throw transcribeErr;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      const rawText = whisper.text;
+      if (!rawText || isNoiseTag(rawText)) throw new Error('No speech detected in this recording.');
+      const text = await finalizeText(rawText, id, (store.get('vocabulary') as VocabularyEntry[]) ?? []);
+      const aiEnabled = (store.get('dictation.aiPostProcessing') as boolean) ?? true;
+      const promptLabel = aiService.getPromptLabel();
+      const transcribed: RecordingEntry = {
+        ...entry,
+        text,
+        rawText,
+        wordCount: countWords(text),
+        rawWordCount: countWords(rawText),
+        mode: aiEnabled && promptLabel !== 'default' ? promptLabel : undefined,
+        error: undefined,
+      };
+      historyService.add(transcribed);
+      log.info(
+        'Retry transcribed (id=%s chars=%d audio=%ss avgLogprob=%s model=%s)',
+        id, text.length, entry.durationSeconds.toFixed(1), whisper.avgLogprob === null ? 'n/a' : whisper.avgLogprob.toFixed(3), whisper.model ?? 'local',
+      );
+      return { success: true, data: transcribed };
+    } catch (err) {
+      log.warn('Retry failed (id=%s): %s', id, describeError(err));
+      return { success: false, error: formatApiError(err) };
+    }
   }
 
   guardedIpc.handle(IPC.SETTINGS_GET, () => {
@@ -638,6 +770,7 @@ export function registerIpcHandlers(
     setTranscriptionState('transcribing');
     aiService.warmup().catch((err) => { log.warn('AI warmup failed:', err); });
     let sentAs = 'nothing yet';
+    let retryPayload: RetryPayload | null = null;
     try {
       // Adaptive timeout: max(30s, audioDuration * 3), capped at 120s
       const audioDurationSec = samples.length / sampleRate;
@@ -686,6 +819,7 @@ export function registerIpcHandlers(
         ? `webm ${(whisperCompressed.byteLength / (1024 * 1024)).toFixed(1)} MB`
         : `pcm ${(whisperInput.byteLength / (1024 * 1024)).toFixed(1)} MB`;
 
+      retryPayload = { pcm: whisperInput, compressed: hasWebm ? whisperCompressed : undefined };
       const abort = new AbortController();
       const timeoutId = setTimeout(() => abort.abort(), adaptiveTimeout);
       let whisper: TranscriptionResult;
@@ -699,6 +833,7 @@ export function registerIpcHandlers(
       } finally {
         clearTimeout(timeoutId);
       }
+      retryPayload = null;
       const { text: rawText, avgLogprob, noSpeech } = whisper;
 
       const vocabEntries = (store.get('vocabulary') as VocabularyEntry[]) ?? [];
@@ -746,37 +881,7 @@ export function registerIpcHandlers(
       }
 
       setTranscriptionState('processing');
-      const { text: speechText, stripped } = stripTrailingCredits(rawText);
-      if (stripped) {
-        log.warn('Dropped trailing credits hallucination (id=%s): "%s"', entryId, dictatedText(stripped));
-      }
-      // Vocabulary runs before AI so the model sees the intended spellings instead of
-      // "correcting" the trigger phrase; a second pass only if the model rewrote the text.
-      const vocabText = runVocabulary(speechText, vocabEntries, 1);
-      let text: string;
-      try {
-        let aiTimeoutId: ReturnType<typeof setTimeout>;
-        text = await Promise.race([
-          aiService.process(vocabText).then((result) => {
-            clearTimeout(aiTimeoutId);
-            return result;
-          }),
-          new Promise<never>((_, reject) => {
-            aiTimeoutId = setTimeout(() => reject(new Error('AI processing timed out')), AI_TIMEOUT_MS);
-          }),
-        ]);
-      } catch (aiErr) {
-        log.warn('AI processing failed, using raw text:', aiErr);
-        text = vocabText;
-        const aiMsg = formatApiError(aiErr);
-        for (const win of BrowserWindow.getAllWindows()) {
-          win.webContents.send(IPC.NOTIFICATION_ERROR, `AI processing failed: ${aiMsg} Using raw transcription.`);
-        }
-      }
-      if (text !== vocabText) {
-        text = runVocabulary(text, selectTriggeredEntries(speechText, vocabEntries), 2);
-      }
-      text = stripUnsafeChars(text);
+      const text = await finalizeText(rawText, entryId, vocabEntries);
 
       // Capture the focused window FIRST — before any Electron UI operations
       // (broadcastState, clipboard, scheduleIdle) that may shift OS focus.
@@ -795,10 +900,11 @@ export function registerIpcHandlers(
       // a value well below ~1.3 on a long recording means Whisper dropped part of the speech.
       const rawWords = countWords(rawText);
       log.info(
-        'Transcription done. id=%s autoPaste=%s, chars=%d, audio=%ss, speech=%ss, longestRun=%ss, trailingSilence=%ss, rawWords=%d, wps=%s, avgLogprob=%s, noSpeech=%s, thr=%s',
+        'Transcription done. id=%s autoPaste=%s, chars=%d, audio=%ss, speech=%ss, longestRun=%ss, trailingSilence=%ss, rawWords=%d, wps=%s, avgLogprob=%s, noSpeech=%s, thr=%s, model=%s',
         entryId, autoPaste, text.length, audioDurationSec.toFixed(1), metrics.speechSeconds.toFixed(1), metrics.longestSpeechRunSeconds.toFixed(2),
         metrics.trailingSilenceSeconds.toFixed(1), rawWords, (rawWords / audioDurationSec).toFixed(2),
         avgLogprob === null ? 'n/a' : avgLogprob.toFixed(3), formatNoSpeech(noSpeech), metrics.speechThreshold.toFixed(4),
+        whisper.model ?? 'local',
       );
 
       const clipboardOk = await writeClipboardVerified(textForPasteTarget(text, pasteService.getTargetWindowClass()));
@@ -847,11 +953,13 @@ export function registerIpcHandlers(
 
       event.sender.send(IPC.TRANSCRIPTION_RESULT, { id: entryId, text, appName, durationSeconds });
     } catch (err) {
-      const msg = formatApiError(err);
       log.warn(
         'Dictation failed (id=%s engine=%s audio=%ss sent=%s): %s',
         entryId, engine, metrics.durationSeconds.toFixed(1), sentAs, describeError(err),
       );
+      const saved = retryPayload !== null
+        && await saveFailedRecording(entryId, retryPayload, sampleRate, metrics.durationSeconds, failureReason(err));
+      const msg = saved ? withSavedNote(formatApiError(err)) : formatApiError(err);
       setTranscriptionState('error', 1500);
       event.sender.send(IPC.TRANSCRIPTION_ERROR, msg);
       const overlay = getOverlayWindow();
@@ -898,6 +1006,15 @@ export function registerIpcHandlers(
       return { success: false, error: 'Invalid recording ID' };
     }
     return wrapHandler('HISTORY_DELETE', () => historyService.delete(id));
+  });
+
+  guardedIpc.handle(IPC.HISTORY_RETRY, (_event, id: string) => {
+    if (!id || typeof id !== 'string' || id.length > MAX_ID_LENGTH) {
+      return { success: false, error: 'Invalid recording ID' };
+    }
+    const run = transcriptionQueue.then(() => retryFailedRecording(id));
+    transcriptionQueue = run.catch(() => undefined);
+    return run;
   });
 
   guardedIpc.handle(IPC.HISTORY_SEARCH, (_event, query: string) =>
